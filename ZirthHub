@@ -4640,73 +4640,103 @@ task.spawn(function()
 	end
 end)
 
-local function KINON_TryFallbackParry()
-	local fired = false
-	pcall(function()
-		local playerGui = LP:FindFirstChildOfClass("PlayerGui")
-		local survivorGui = playerGui and (playerGui:FindFirstChild("Survivor-mob") or playerGui:FindFirstChild("Survivor"))
-		local controls = survivorGui and survivorGui:FindFirstChild("Controls")
-		local actionButton = controls and (controls:FindFirstChild("Gui-mob") or controls:FindFirstChild("action"))
-		if actionButton then
-			local E = KINON_ParryEngine
-			-- masih ada tekanan yang berjalan: jangan numpuk Down baru
-			if tick() - (E.PressAt or 0) < 0.12 then return end
-			E.PressAt = tick()
-			local function sendUp()
-				if typeof(firesignal) == "function" then
-					pcall(function() firesignal(actionButton.MouseButton1Up) end)
-				end
-				if typeof(getconnections) == "function" then
-					local okUp, upLinks = pcall(function() return getconnections(actionButton.MouseButton1Up) end)
-					if okUp and type(upLinks) == "table" then
-						for _, link in ipairs(upLinks) do pcall(function() link:Fire() end) end
-					end
-				end
+local KINON_ParryButtonNames = { "Gui-mob", "action", "Parry", "parry", "Dagger", "dagger" }
+local function KINON_FindParryButton()
+	local playerGui = LP:FindFirstChildOfClass("PlayerGui")
+	if not playerGui then return nil end
+	for _, guiName in ipairs({ "Survivor-mob", "Survivor" }) do
+		local gui = playerGui:FindFirstChild(guiName)
+		local controls = gui and gui:FindFirstChild("Controls")
+		if controls then
+			for _, n in ipairs(KINON_ParryButtonNames) do
+				local b = controls:FindFirstChild(n)
+				if b and b:IsA("GuiObject") then return b end
 			end
-			if typeof(firesignal) == "function" then
-				pcall(function() firesignal(actionButton.MouseButton1Down) end)
-				fired = true
-			end
-			if typeof(getconnections) == "function" then
-				local okDown, downLinks = pcall(function() return getconnections(actionButton.MouseButton1Down) end)
-				if okDown and type(downLinks) == "table" then
-					for _, link in ipairs(downLinks) do pcall(function() link:Fire(); fired = true end) end
-				end
-			end
-			-- Up dikirim setelah game sempat memproses Down, lalu sekali lagi sebagai jaminan
-			task.delay(0.05, sendUp)
-			task.delay(0.25, sendUp)
 		end
-	end)
+	end
+	return nil
+end
 
-	local tool = KINON_GetParryTool()
-	if typeof(tool) == "Instance" and tool:IsA("Tool") then
-		pcall(function() tool:Activate(); fired = true end)
+-- satu tekanan bersih: SATU Down, lalu Up pasti dikirim (tidak numpuk, tidak ketahan)
+local function KINON_PressButton(btn)
+	local E = KINON_ParryEngine
+	if E.PressActive and tick() - (E.PressAt or 0) < 0.5 then return false end
+	if tick() - (E.PressAt or 0) < 0.08 then return false end
+	E.PressAt = tick()
+	E.PressActive = true
+
+	local downDone, usedTouch = false, false
+	local touchId, tx, ty = 9100 + math.random(1, 800), 0, 0
+
+	-- 1) firesignal (executor umum, HP & PC)
+	if typeof(firesignal) == "function" then
+		downDone = pcall(function() firesignal(btn.MouseButton1Down) end)
+	end
+	-- 2) getconnections: hanya kalau firesignal tidak ada/gagal (jangan Down dua kali)
+	if not downDone and typeof(getconnections) == "function" then
+		local ok, links = pcall(function() return getconnections(btn.MouseButton1Down) end)
+		if ok and type(links) == "table" then
+			for _, link in ipairs(links) do
+				if pcall(function() link:Fire() end) then downDone = true end
+			end
+		end
+	end
+	-- 3) sentuhan virtual: executor HP yang tidak punya firesignal/getconnections
+	if not downDone then
+		local ok = pcall(function()
+			local vim = game:GetService("VirtualInputManager")
+			local ap, as = btn.AbsolutePosition, btn.AbsoluteSize
+			local ix, iy = 0, 0
+			local sg = btn:FindFirstAncestorWhichIsA("ScreenGui")
+			if not (sg and sg.IgnoreGuiInset) then
+				local inset = game:GetService("GuiService"):GetGuiInset()
+				ix, iy = inset.X, inset.Y
+			end
+			tx, ty = ap.X + as.X * 0.5 + ix, ap.Y + as.Y * 0.5 + iy
+			vim:SendTouchEvent(touchId, 0, tx, ty)
+		end)
+		if ok then downDone, usedTouch = true, true end
 	end
 
-	pcall(function()
-		local character = LP.Character
-		local humanoid = character and character:FindFirstChildOfClass("Humanoid")
-		if humanoid then
-			local animator = humanoid:FindFirstChildOfClass("Animator") or humanoid
-			local toolObj = typeof(tool) == "Instance" and tool or nil
-			local animId = toolObj and toolObj:GetAttribute("useanim") or "109133187196613"
-			local numericId = tostring(animId):match("%d+")
-			if numericId and numericId ~= "" then
-				local animation = Instance.new("Animation")
-				animation.AnimationId = "rbxassetid://" .. numericId
-				local animTrack = animator:LoadAnimation(animation)
-				animTrack.Priority = Enum.AnimationPriority.Action
-				animTrack:Play()
-				fired = true
-				task.delay(1.5, function()
-					pcall(function() animTrack:Stop() end)
-					pcall(function() animTrack:Destroy() end)
-					pcall(function() animation:Destroy() end)
-				end)
+	local released = false
+	local function release()
+		if released then return end
+		released = true
+		if usedTouch then
+			pcall(function() game:GetService("VirtualInputManager"):SendTouchEvent(touchId, 2, tx, ty) end)
+		else
+			if typeof(firesignal) == "function" then
+				pcall(function() firesignal(btn.MouseButton1Up) end)
+			end
+			if typeof(getconnections) == "function" and not (typeof(firesignal) == "function") then
+				local ok, links = pcall(function() return getconnections(btn.MouseButton1Up) end)
+				if ok and type(links) == "table" then
+					for _, link in ipairs(links) do pcall(function() link:Fire() end) end
+				end
 			end
 		end
-	end)
+		E.PressActive = false
+	end
+	task.delay(0.04, release)
+	-- jaring pengaman: kalau delay di atas tidak jalan, tetap dilepas
+	task.delay(0.3, function() if not released then release() end E.PressActive = false end)
+	return downDone
+end
+
+local function KINON_TryFallbackParry()
+	local fired = false
+	local btn = KINON_FindParryButton()
+	if btn then
+		local ok, res = pcall(KINON_PressButton, btn)
+		if ok and res then fired = true end
+	end
+	-- tombol tidak ada / tidak bisa ditekan: pakai tool langsung (satu kali saja, tidak dobel dengan tombol)
+	if not fired then
+		local tool = KINON_GetParryTool()
+		if typeof(tool) == "Instance" and tool:IsA("Tool") then
+			if pcall(function() tool:Activate() end) then fired = true end
+		end
+	end
 	return fired
 end
 
@@ -4866,8 +4896,62 @@ local function KINON_IsSafeToParry(char)
 	return true
 end
 
+local KINON_StunWords = { "stun", "immobile", "dizzy", "paraly", "frozen", "freeze" }
+local KINON_StunCache = setmetatable({}, { __mode = "k" })
+local function KINON_KillerImmobile(model)
+	if not model then return false end
+	local now = os.clock()
+	local c = KINON_StunCache[model]
+	if c and now - c.t < 0.08 then return c.v end
+	local result = false
+	local function scan(inst)
+		if not inst then return false end
+		local ok, attrs = pcall(function() return inst:GetAttributes() end)
+		if not ok or type(attrs) ~= "table" then return false end
+		for name, value in pairs(attrs) do
+			if value == true then
+				local n = string.lower(tostring(name))
+				if not n:find("^can") and not n:find("^has") and not n:find("immune", 1, true) and not n:find("resist", 1, true) then
+					for _, w in ipairs(KINON_StunWords) do
+						if n:find(w, 1, true) then return true end
+					end
+				end
+			end
+		end
+		return false
+	end
+	result = scan(model)
+	if not result then
+		local plr = Players:GetPlayerFromCharacter(model)
+		result = scan(plr)
+	end
+	if not result then
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		if hum and hum.PlatformStand == true then result = true end
+	end
+	if not result then
+		local hum = model:FindFirstChildOfClass("Humanoid")
+		local animator = hum and hum:FindFirstChildOfClass("Animator")
+		if animator then
+			local okT, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+			if okT and tracks then
+				for _, playing in ipairs(tracks) do
+					local label = ""
+					pcall(function()
+						label = string.lower(tostring(playing.Name or "") .. " " .. tostring(playing.Animation and playing.Animation.Name or ""))
+					end)
+					if label:find("stun", 1, true) or label:find("dizzy", 1, true) then result = true break end
+				end
+			end
+		end
+	end
+	KINON_StunCache[model] = { t = now, v = result }
+	return result
+end
+
 local function KINON_TryParry(reason, killerRoot, fast)
 	if unloaded or not (Parry.Enabled or ParryV2.Enabled) then return false end
+	if killerRoot and KINON_KillerImmobile(killerRoot.Parent) then return KINON_ParryDeny("killer stun/immobile") end
 	local closeNow, veryClose, pointBlank = false, false, false
 	if killerRoot then
 		local myRoot = getRoot()
@@ -4932,6 +5016,9 @@ local function KINON_TryParry(reason, killerRoot, fast)
 		if okUse and canUse == false then return KINON_ParryDeny("dagger belum siap (CanUse=false)") end
 	end
 
+	if not client and typeof(parryTool) == "Instance" and parryTool:IsA("Tool") and parryTool.Enabled == false then
+		return KINON_ParryDeny("dagger cooldown (tool nonaktif)")
+	end
 	if tick() - (KINON_ParryEngine.LastSuccess or 0) < (pointBlank and 0.03 or 0.1) then return false end
 
 	KINON_ParryEngine.LastAttempt = tick()
@@ -4954,7 +5041,7 @@ local function KINON_TryParry(reason, killerRoot, fast)
 	local fallbackOk, fallbackFired = pcall(KINON_TryFallbackParry)
 	if fallbackOk and fallbackFired then
 		KINON_ParryEngine.LastSuccess = tick()
-		KINON_ParryEngine.CDUntil = tick() + KINON_ParryEngine.GetCD(nil)
+		KINON_ParryEngine.CDUntil = tick() + math.max(KINON_ParryEngine.GetCD(nil), 1.0)
 		return true
 	end
 	return false
@@ -5138,7 +5225,6 @@ do
 		if now - (E.LastSuccess or 0) < 0.03 then return false end
 		local client = KINON_FindParryClient(true)
 		if client and (client.isParryOnCooldown or client.isParryResolving) then
-			if now - (E.GateAt or 0) > 0.05 then E.GateAt = now; return true end
 			return false
 		end
 		return true
@@ -7314,6 +7400,485 @@ do
     end)
 end
 
+-- ===== KILLER UTILITIES (ported from Kinon) =====
+State.Utilities = State.Utilities or {}
+do
+	local U = State.Utilities
+	if U.DashRadius == nil then U.DashRadius = 50 end
+	if U.AimRadius == nil then U.AimRadius = 50 end
+	if U.PalletBreakMult == nil then U.PalletBreakMult = 5 end
+	if U.AutoStalkRange == nil then U.AutoStalkRange = 150 end
+end
+do
+	local Lighting = game:GetService("Lighting")
+	local RunService = game:GetService("RunService")
+	local ENV = getgenv and getgenv() or _G
+	ENV.VD = ENV.VD or {}
+	State.AntiBlindOn = false
+	local hb
+	local saved = {}
+
+	State.IsKillerNow = function()
+		local char = LP.Character
+		if not char then return false end
+		if LP.Team and string.find(string.lower(LP.Team.Name), "killer", 1, true) then return true end
+		if char:GetAttribute("MorphedKiller") then return true end
+		return false
+	end
+
+	local function remember(inst, prop)
+		saved[#saved + 1] = { inst, prop, inst[prop] }
+	end
+
+	local function clearVisuals()
+		if not State.AntiBlindOn or not State.IsKillerNow() then return end
+		for _, child in ipairs(Lighting:GetChildren()) do
+			if child:IsA("BlurEffect") then
+				if child.Enabled or child.Size ~= 0 then
+					remember(child, "Enabled"); remember(child, "Size")
+					child.Size = 0
+					child.Enabled = false
+				end
+			elseif child:IsA("ColorCorrectionEffect") then
+				if child.Enabled and (child.Brightness < -0.2 or child.Contrast > 0.5) then
+					remember(child, "Enabled")
+					child.Enabled = false
+				end
+			end
+		end
+		local pg = LP:FindFirstChild("PlayerGui")
+		if pg then
+			for _, gui in ipairs(pg:GetChildren()) do
+				if gui:IsA("ScreenGui") and gui.Enabled then
+					local n = string.lower(gui.Name)
+					if n:find("blind", 1, true) or n:find("flash", 1, true) then
+						remember(gui, "Enabled")
+						gui.Enabled = false
+					end
+				end
+			end
+		end
+	end
+
+	State.UtilityHandlers.AntiBlindFlashlightK = function(on)
+		State.AntiBlindOn = on == true
+		ENV.VD.KILLER_AntiBlind = State.AntiBlindOn
+		if hb then hb:Disconnect(); hb = nil end
+		if State.AntiBlindOn then
+			hb = RunService.Heartbeat:Connect(clearVisuals)
+		else
+			for i = #saved, 1, -1 do
+				local e = saved[i]
+				pcall(function() e[1][e[2]] = e[3] end)
+			end
+			saved = {}
+		end
+	end
+end
+do
+	local ENV = getgenv and getgenv() or _G
+	ENV.VD = ENV.VD or {}
+	ENV.VD.NoFallDamage = false
+	local function sync()
+		ENV.VD.NoFallDamage = (State.NoSlow.K or State.NoSlow.S) and true or false
+	end
+	State.UtilityHandlers.NoSlowDown = function(on)
+		State.NoSlow.K = on == true
+		State.NoSlow.S = on == true
+		sync()
+	end
+end
+do
+	local U = State.Utilities
+	local DASH_ANIM = "rbxassetid://98163597193511"
+	local flags = { dash = false, aim = false }
+	local conn, charConn, animConn, guiConn
+	local dashActive = false
+	local attackInput, attackAt, tapUntil = nil, 0, 0
+	local dashTarget, aimTarget
+	local guiHooked = false
+
+	local function isSurvivor(p)
+		local t = p and p.Team and p.Team.Name
+		return t ~= nil and string.find(string.lower(t), "survivor", 1, true) ~= nil
+	end
+
+	local function myRoot()
+		local c = LP.Character
+		return c and c:FindFirstChild("HumanoidRootPart")
+	end
+
+	local function hooked(ch)
+		return ch:GetAttribute("IsHooked") == true or ch:GetAttribute("State") == "Hooked"
+	end
+
+	local function closestWithin(radius)
+		local root = myRoot()
+		if not root then return nil end
+		local best, bestDist = nil, radius
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LP and isSurvivor(plr) and plr.Character then
+				local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+				local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+				if hum and hrp and hum.Health > 30 and not hooked(plr.Character) then
+					local d = (hrp.Position - root.Position).Magnitude
+					if d <= bestDist then best, bestDist = hrp, d end
+				end
+			end
+		end
+		return best
+	end
+
+	local function targetValid(part, radius)
+		if not part or not part.Parent then return false end
+		local ch = part.Parent
+		local hum = ch:FindFirstChildOfClass("Humanoid")
+		local root = myRoot()
+		if not hum or not root or hum.Health <= 30 or hooked(ch) then return false end
+		return (part.Position - root.Position).Magnitude <= radius
+	end
+
+	local function hookDashChar(char)
+		task.spawn(function()
+			local hum = char:WaitForChild("Humanoid", 5)
+			local animator = hum and hum:WaitForChild("Animator", 5)
+			if not animator or unloaded then return end
+			if animConn then animConn:Disconnect() end
+			animConn = animator.AnimationPlayed:Connect(function(track)
+				local id = track.Animation and track.Animation.AnimationId
+				if id == DASH_ANIM and flags.dash then
+					dashActive = true
+					track.Stopped:Connect(function() dashActive = false end)
+					task.delay(1.5, function() dashActive = false end)
+				end
+			end)
+		end)
+	end
+
+	local function hookAttackButton(obj)
+		if not obj:IsA("GuiButton") then return end
+		
+		if obj:FindFirstAncestor("Survivor-mob") or obj:FindFirstAncestor("Survivor") then return end
+		local n = string.lower(obj.Name)
+		if string.find(n, "attack", 1, true) or string.find(n, "hit", 1, true)
+			or string.find(n, "slash", 1, true) or string.find(n, "swing", 1, true) then
+			obj.InputBegan:Connect(function(input)
+				if not State.IsKillerNow() then return end
+				if input.UserInputType == Enum.UserInputType.Touch
+					or input.UserInputType == Enum.UserInputType.MouseButton1 then
+					attackInput, attackAt = input, os.clock()
+				end
+			end)
+			obj.TouchTap:Connect(function() if State.IsKillerNow() then tapUntil = os.clock() + 0.25 end end)
+		end
+	end
+
+	local function attackHeld()
+		if attackInput then
+			local st = attackInput.UserInputState
+			if st == Enum.UserInputState.End or st == Enum.UserInputState.Cancel or os.clock() - attackAt > 8 then
+				attackInput = nil
+			else
+				return true
+			end
+		end
+		return os.clock() < tapUntil
+	end
+
+	local function step()
+		if unloaded then return end
+		local cam = workspace.CurrentCamera
+		if not cam then return end
+		if flags.dash and dashActive and State.IsKillerNow() then
+			local radius = tonumber(U.DashRadius) or 50
+			if not targetValid(dashTarget, radius * 1.3) then dashTarget = closestWithin(radius) end
+			if dashTarget then cam.CFrame = CFrame.new(cam.CFrame.Position, dashTarget.Position) end
+		else
+			dashTarget = nil
+		end
+		-- Veil: lagi pegang/lempar tombak (spearmode) -> jangan kunci kamera (+ jeda 0.4s setelah lempar)
+		local mc = LP.Character
+		if mc and (mc:GetAttribute("spearmode") == true or mc:GetAttribute("VeilSpearEquipped") == true) then
+			U.SpearUntil = os.clock() + 0.4
+		end
+		local spearBlock = os.clock() < (U.SpearUntil or 0)
+		if flags.aim and not spearBlock and State.IsKillerNow() and attackHeld() then
+			local radius = tonumber(U.AimRadius) or 50
+			if not targetValid(aimTarget, radius * 1.3) then aimTarget = closestWithin(radius) end
+			if aimTarget then cam.CFrame = CFrame.new(cam.CFrame.Position, aimTarget.Position) end
+		else
+			aimTarget = nil
+		end
+	end
+
+	local function sync()
+		local need = flags.dash or flags.aim
+		if need and not conn then
+			conn = RunService.RenderStepped:Connect(function() pcall(step) end)
+			if LP.Character then hookDashChar(LP.Character) end
+			charConn = LP.CharacterAdded:Connect(hookDashChar)
+			if not guiHooked then
+				guiHooked = true
+				task.spawn(function()
+					local pg = LP:WaitForChild("PlayerGui", 10)
+					if not pg then return end
+					for _, d in ipairs(pg:GetDescendants()) do pcall(hookAttackButton, d) end
+					guiConn = pg.DescendantAdded:Connect(function(d) pcall(hookAttackButton, d) end)
+				end)
+			end
+		elseif not need and conn then
+			conn:Disconnect(); conn = nil
+			if charConn then charConn:Disconnect(); charConn = nil end
+			if animConn then animConn:Disconnect(); animConn = nil end
+			if guiConn then guiConn:Disconnect(); guiConn = nil end
+			guiHooked = false
+			dashActive, dashTarget, aimTarget = false, nil, nil
+		end
+	end
+
+	do
+
+		local breakConn
+		local origAttrs = {}
+		local BREAK_ATTRS = { "breakspeed", "PalletBreakSpeed", "InteractSpeed", "ActionSpeed" }
+		local PALLET_WORDS = { "pallet", "break", "kick" }
+		local OTHER_WORDS = { "heal", "repair", "generator", "gen", "damage", "vault", "window", "unhook", "hook", "gate", "carry", "pickup", "grab", "sabotage", "stalk" }
+		local genCache, genCacheAt = {}, 0
+		local function nearGenerator(char)
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then return false end
+			if os.clock() - genCacheAt > 3 then
+				genCacheAt = os.clock()
+				genCache = {}
+				pcall(function()
+					for _, d in ipairs(workspace:GetDescendants()) do
+						if d:IsA("Model") and string.lower(d.Name) == "generator" then
+							genCache[#genCache + 1] = d
+						end
+					end
+				end)
+			end
+			for _, g in ipairs(genCache) do
+				if g.Parent then
+					local ok, pos = pcall(function() return g:GetPivot().Position end)
+					if ok and pos and (pos - root.Position).Magnitude <= 9 then return true end
+				end
+			end
+			return false
+		end
+		local palletCache, palletCacheAt = {}, 0
+		local function nearPallet(char)
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			if not root then return false end
+			if os.clock() - palletCacheAt > 3 then
+				palletCacheAt = os.clock()
+				palletCache = {}
+				pcall(function()
+					for _, d in ipairs(workspace:GetDescendants()) do
+						if (d.Name == "Pallet" or d.Name == "Palletwrong") and (d:IsA("Model") or d:IsA("BasePart")) then
+							palletCache[#palletCache + 1] = d
+						end
+					end
+				end)
+			end
+			for _, p in ipairs(palletCache) do
+				if p.Parent then
+					local ok, pos = pcall(function() return p:GetPivot().Position end)
+					if ok and pos and (pos - root.Position).Magnitude <= 10 then return true end
+				end
+			end
+			return false
+		end
+		local lastDbg
+		local function dbg(...)
+			local msg = table.concat({ ... }, " ")
+			if msg == lastDbg then return end
+			lastDbg = msg
+			print("[FastBreak] " .. msg)
+		end
+
+		local function isPalletAction(actionStr)
+			if not actionStr or actionStr == "" then return false end
+			local lower = string.lower(tostring(actionStr))
+			for _, w in ipairs(PALLET_WORDS) do
+				if lower:find(w, 1, true) then return true end
+			end
+			return false
+		end
+
+		local function hasPalletAnim(animator)
+			if not animator then return false end
+			local ok, tracks = pcall(function() return animator:GetPlayingAnimationTracks() end)
+			if not ok or not tracks then return false end
+			for _, track in ipairs(tracks) do
+				if track.Animation then
+					local n = string.lower(track.Animation.Name or "")
+					for _, w in ipairs(PALLET_WORDS) do
+						if n:find(w, 1, true) then return true end
+					end
+				end
+			end
+			return false
+		end
+
+		local function restoreAttrs()
+			if next(origAttrs) == nil then return end
+			local char = LP.Character
+			if char then
+				for _, name in ipairs(BREAK_ATTRS) do
+					if origAttrs[name] ~= nil then
+						local v = origAttrs[name]
+						pcall(function() char:SetAttribute(name, v ~= false and v or nil) end)
+					end
+				end
+			end
+			table.clear(origAttrs)
+		end
+
+		State.UtilityHandlers.FastBreakPalletK = function(on)
+			if breakConn then breakConn:Disconnect(); breakConn = nil end
+			if not on then
+				restoreAttrs()
+				return
+			end
+			breakConn = RunService.Heartbeat:Connect(function()
+				local char = LP.Character
+				if not char then return end
+
+				local teamName = LP.Team and string.lower(LP.Team.Name) or ""
+				local isKiller = (char:GetAttribute("IsKiller") == true or teamName:find("killer", 1, true) ~= nil)
+					and not teamName:find("survivor", 1, true)
+				if not isKiller then
+					if next(origAttrs) ~= nil then table.clear(origAttrs) end
+					return
+				end
+
+				local ci = char:FindFirstChild("CheckInterractable")
+				local action = ci and (ci:GetAttribute("action") or ci:GetAttribute("Action"))
+				local actionLower = action and string.lower(tostring(action)) or ""
+				local actionIsPallet = isPalletAction(action)
+				if actionIsPallet then
+					for _, w in ipairs(OTHER_WORDS) do
+						if actionLower:find(w, 1, true) then actionIsPallet = false; break end
+					end
+				end
+
+				local hum = char:FindFirstChildOfClass("Humanoid")
+				local animator = hum and hum:FindFirstChildOfClass("Animator")
+				local animIsPallet = hasPalletAnim(animator)
+
+				local otherAction = false
+				if actionLower ~= "" and not actionIsPallet then
+					for _, w in ipairs(OTHER_WORDS) do
+						if actionLower:find(w, 1, true) then otherAction = true; break end
+					end
+				end
+				if otherAction then
+					dbg("skip: action =", actionLower)
+					restoreAttrs()
+					return
+				end
+
+				local shouldBoost = actionIsPallet or animIsPallet
+				if not shouldBoost then
+					local isImmobile = char:GetAttribute("Immobile") or char:GetAttribute("immobile")
+					if isImmobile and (animIsPallet or nearPallet(char)) then
+						shouldBoost = true
+					end
+				end
+				if shouldBoost and (not nearPallet(char) or (nearGenerator(char) and not animIsPallet and not actionIsPallet)) then
+					shouldBoost = false
+				end
+
+				if not shouldBoost then
+					dbg("idle | action =", actionLower)
+					restoreAttrs()
+					return
+				end
+
+				dbg("BOOST | action =", actionLower, "| anim =", tostring(animIsPallet), "| immobile =", tostring(char:GetAttribute("Immobile") or char:GetAttribute("immobile") or false))
+				local mult = math.clamp(tonumber(U.PalletBreakMult) or 5, 1, 20)
+				pcall(function()
+					for _, name in ipairs(BREAK_ATTRS) do
+						if origAttrs[name] == nil then
+							local cur = char:GetAttribute(name)
+							origAttrs[name] = cur == nil and false or cur
+						end
+						char:SetAttribute(name, mult)
+					end
+				end)
+
+				if animator then
+					for _, track in ipairs(animator:GetPlayingAnimationTracks()) do
+						if track.Animation then
+							local n = string.lower(track.Animation.Name or "")
+							for _, w in ipairs(PALLET_WORDS) do
+								if n:find(w, 1, true) then track:AdjustSpeed(mult); break end
+							end
+						end
+					end
+				end
+				if hum and hum.WalkSpeed == 0 then
+					hum.WalkSpeed = 16 * math.min(mult, 3)
+				end
+			end)
+		end
+	end
+
+	State.UtilityHandlers.DashLockK = function(on)
+		flags.dash = on == true
+		if not flags.dash then dashActive = false end
+		sync()
+	end
+	State.UtilityHandlers.AimlockAttackK = function(on)
+		flags.aim = on == true
+		if not flags.aim then aimTarget, attackInput, tapUntil = nil, nil, 0 end
+		sync()
+	end
+end
+do
+	local ReplicatedStorage = game:GetService("ReplicatedStorage")
+	local stalkConn
+	local function stalkRemote()
+		local r = ReplicatedStorage:FindFirstChild("Remotes")
+		local k = r and r:FindFirstChild("Killers")
+		local st = k and k:FindFirstChild("Stalker")
+		return st and st:FindFirstChild("StartStalking")
+	end
+	local function closestSurvivor(range)
+		local root = LP.Character and LP.Character:FindFirstChild("HumanoidRootPart")
+		if not root then return nil end
+		local best, bestDist = nil, range
+		for _, plr in ipairs(Players:GetPlayers()) do
+			if plr ~= LP and plr.Character and plr.Team and string.find(string.lower(plr.Team.Name), "survivor", 1, true) then
+				local hum = plr.Character:FindFirstChildOfClass("Humanoid")
+				local hrp = plr.Character:FindFirstChild("HumanoidRootPart")
+				if hum and hrp and hum.Health > 30 then
+					local dist = (hrp.Position - root.Position).Magnitude
+					if dist <= bestDist then best, bestDist = plr, dist end
+				end
+			end
+		end
+		return best
+	end
+	State.UtilityHandlers.AutoStalkK = function(on)
+		if stalkConn then stalkConn:Disconnect(); stalkConn = nil end
+		if not on then return end
+		local last = 0
+		stalkConn = RunService.Heartbeat:Connect(function()
+			local now = os.clock()
+			if now - last < 0.3 then return end
+			last = now
+			if not State.IsKillerNow() then return end
+			local range = math.clamp(tonumber(State.Utilities.AutoStalkRange) or 150, 20, 500)
+			local target = closestSurvivor(range)
+			if not target then return end
+			local remote = stalkRemote()
+			if remote then pcall(function() remote:FireServer(target) end) end
+		end)
+	end
+end
+
 -- Killer is intentionally an empty placeholder for now.
 local KillerTab = CreateTab("KILLER", ICONS.KILLER, 3)
 do
@@ -7357,6 +7922,44 @@ do
     end)
     CreateSlider(SpearSection, "Spear Speed (studs/s)", 60, 350, 180, "", function(value)
         State.SpearObj.SpearSpeed = value
+    end)
+end
+
+do
+    local KUtil = CreateSection(KillerTab, "KILLER UTILITIES", false)
+    local KU = State.Utilities
+    CreateToggle(KUtil, "Aimlock Attack", false, function(state)
+        KU.AimlockAttackK = state
+        State.UtilityHandlers.AimlockAttackK(state)
+    end)
+    CreateToggle(KUtil, "Dash Lock", false, function(state)
+        KU.DashLockK = state
+        State.UtilityHandlers.DashLockK(state)
+    end)
+    CreateToggle(KUtil, "Auto Stalk (Myers)", false, function(state)
+        KU.AutoStalkK = state
+        State.UtilityHandlers.AutoStalkK(state)
+    end)
+    CreateToggle(KUtil, "Fast Break Pallet", false, function(state)
+        KU.FastBreakPalletK = state
+        State.UtilityHandlers.FastBreakPalletK(state)
+    end)
+    CreateToggle(KUtil, "Anti Blind Flashlight", false, function(state)
+        KU.AntiBlindFlashlightK = state
+        State.UtilityHandlers.AntiBlindFlashlightK(state)
+    end)
+    -- slider di bawah, nama slider menyebut fiturnya
+    CreateSlider(KUtil, "Aimlock Attack - Lock Radius", 20, 150, 50, " studs", function(value)
+        KU.AimRadius = value
+    end)
+    CreateSlider(KUtil, "Dash Lock - Lock Radius", 20, 150, 50, " studs", function(value)
+        KU.DashRadius = value
+    end)
+    CreateSlider(KUtil, "Auto Stalk (Myers) - Range", 20, 500, 150, " studs", function(value)
+        KU.AutoStalkRange = value
+    end)
+    CreateSlider(KUtil, "Fast Break Pallet - Speed", 1, 20, 5, "x", function(value)
+        KU.PalletBreakMult = value
     end)
 end
 
